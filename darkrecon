@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# darkrecon — OSINT darkweb (via Tor) + GitHub search
+# Prinsip: OSINT pasif & sumber publik saja. Bukan alat eksploitasi.
+#
+# Pemakaian:
+#   darkrecon tor                    -> status Tor (IP keluar, IsTor)
+#   darkrecon dark "<query>" [max]   -> cari di darkweb (Tordex -> Tor66 -> DDG)
+#   darkrecon onion "<url.onion>"    -> ringkasan halaman onion via Tor
+#   darkrecon gh "<query>"           -> cari repo GitHub
+#   darkrecon gh-code "<query>"      -> cari KODE GitHub (butuh gh auth)
+#   darkrecon gh-user "<username>"   -> profil + repo publik user GitHub
+#   darkrecon version                -> versi
+#   darkrecon help                   -> bantuan
+#
+# Env:
+#   DARKRECON_SOCKS   host:port SOCKS5 Tor (default 127.0.0.1:9050)
+
+set -o pipefail
+
+VERSION="1.2.0"
+SOCKS="${DARKRECON_SOCKS:-127.0.0.1:9050}"
+TOR_HOST="${SOCKS%:*}"
+TOR_PORT="${SOCKS##*:}"
+TOR_ARGS=(--socks5-hostname "$SOCKS")
+UA="Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
+
+# Endpoint engine (v3). Kalau salah satu mati, rantai lanjut ke engine berikutnya.
+TORDEX="http://tordexu73joywapk2txdr54jed4imqledpcvcuf75qsas2gwdgksvnyd.onion"
+TOR66="http://tor66sewebgixwhcqfnp5inzp5x5uohhdy3kvtnyfxc2e5mxiuh34iid.onion"
+TOR66_HOST="tor66sewebgixwhcqfnp5inzp5x5uohhdy3kvtnyfxc2e5mxiuh34iid.onion"
+
+die() { echo "[!] $*" >&2; exit 1; }
+
+usage() {
+  cat <<'USAGE'
+darkrecon — OSINT darkweb (via Tor) + GitHub search
+
+Pemakaian:
+  darkrecon tor                    -> status Tor (IP keluar, IsTor)
+  darkrecon dark "<query>" [max]   -> cari di darkweb (Tordex -> Tor66 -> DDG)
+  darkrecon onion "<url.onion>"    -> ringkasan halaman onion via Tor
+  darkrecon gh "<query>"           -> cari repo GitHub
+  darkrecon gh-code "<query>"      -> cari KODE GitHub (butuh gh auth)
+  darkrecon gh-user "<username>"   -> profil + repo publik user GitHub
+  darkrecon version                -> versi
+  darkrecon help                   -> bantuan
+
+Env:
+  DARKRECON_SOCKS   host:port SOCKS5 Tor (default 127.0.0.1:9050)
+
+Contoh:
+  darkrecon tor
+  darkrecon dark "ransomware group"
+  darkrecon onion "http://ransomlookumjrc6erzqn467lkcu2t5h4enjzfigvsxrrktxicysi2yd.onion/"
+  darkrecon gh "darkweb osint"
+USAGE
+}
+
+tor_ready() {
+  timeout 3 bash -c "exec 3<>/dev/tcp/${TOR_HOST}/${TOR_PORT}" 2>/dev/null
+}
+
+require_tor() {
+  tor_ready || die "SOCKS Tor ${SOCKS} tidak bisa dihubungi — jalankan 'tor' dulu (lihat README: Instalasi Tor)"
+}
+
+cmd="${1:-help}"
+shift 2>/dev/null || true
+Q="$*"
+
+case "$cmd" in
+  tor)
+    require_tor
+    curl -s -m 15 "${TOR_ARGS[@]}" https://check.torproject.org/api/ip || die "gagal cek Tor"
+    echo
+    ;;
+
+  dark)
+    Q="$1"
+    MAX="${2:-12}"
+    case "$MAX" in ''|*[!0-9]*) die "max hasil harus angka (contoh: darkrecon dark \"query\" 5)";; esac
+    [ -n "$Q" ] || die "pemakaian: darkrecon dark \"<query>\" [max]"
+    require_tor
+    # Rantai engine darkweb-native (server-rendered, via Tor):
+    #   1. Tordex  (index darkweb murni)
+    #   2. Tor66   (directory/search)
+    #   3. DDG html (fallback campuran clearnet+onion)
+    TMPH=$(mktemp /tmp/darkrecon.XXXXXX.html)
+    trap 'rm -f "$TMPH"' EXIT
+    out=""
+
+    # --- 1. Tordex -------------------------------------------------------
+    curl -sL -m 30 "${TOR_ARGS[@]}" -A "$UA" -G \
+        "${TORDEX}/search" --data-urlencode "query=$Q" -o "$TMPH" 2>/dev/null || true
+    if [ -s "$TMPH" ] && grep -q 'class="result' "$TMPH"; then
+        out=$(python3 - "$TMPH" "$MAX" <<'PY'
+import sys, re, html as h
+doc = open(sys.argv[1], errors="replace").read()
+limit = int(sys.argv[2])
+for b in re.findall(r'<div class="result[^"]*">(.*?)</div>', doc, re.S)[:limit]:
+    t = re.search(r'<h5[^>]*><a[^>]*>(.*?)</a>', b, re.S)
+    u = re.search(r'<h6[^>]*><a[^>]*>(http[^<]+)</a>', b, re.S)
+    d = re.search(r'<p id="desc"[^>]*>(.*?)</p>', b, re.S)
+    if not (t and u):
+        continue
+    print("URL   :", u.group(1).strip())
+    print("JUDUL :", h.unescape(re.sub(r'<[^>]+>', '', t.group(1))).strip())
+    if d:
+        desc = h.unescape(re.sub(r'<[^>]+>', '', d.group(1)))
+        print("DESC  :", re.sub(r'\s+', ' ', desc).strip()[:200])
+    print("-" * 60)
+PY
+)
+    fi
+
+    # --- 2. Tor66 --------------------------------------------------------
+    if [ -z "$out" ]; then
+        curl -sL -m 35 "${TOR_ARGS[@]}" -A "$UA" -G \
+            "${TOR66}/search" --data-urlencode "q=$Q" -o "$TMPH" 2>/dev/null || true
+        if [ -s "$TMPH" ]; then
+            out=$(python3 - "$TMPH" "$TOR66_HOST" "$MAX" <<'PY'
+import sys, re, html as h
+doc = open(sys.argv[1], errors="replace").read()
+self_host = sys.argv[2]
+limit = int(sys.argv[3])
+seen, n = set(), 0
+pat = r"<b><a href='(http://[a-z0-9]{16,56}\.onion[^']*)'>(.*?)</a></b>\s*<br\s*/?>(.*?)<br"
+for m in re.finditer(pat, doc, re.S):
+    url = h.unescape(m.group(1)).split("'")[0]
+    if self_host in url or url.rstrip("/") in seen:
+        continue
+    title = h.unescape(re.sub(r'<[^>]+>', '', m.group(2))).strip()
+    title = re.sub(r'^[\U0001F300-\U0001FAFF\s]+', '', title)
+    if not title or len(title) < 3:
+        continue
+    desc = h.unescape(re.sub(r'<[^>]+>', ' ', m.group(3)))
+    desc = re.sub(r'\s+', ' ', desc).strip()
+    seen.add(url.rstrip("/"))
+    print("URL   :", url)
+    print("JUDUL :", title[:80])
+    if desc:
+        print("DESC  :", desc[:180])
+    print("-" * 60)
+    n += 1
+    if n >= limit:
+        break
+PY
+)
+        fi
+    fi
+
+    # --- 3. DuckDuckGo html (fallback) -----------------------------------
+    if [ -z "$out" ]; then
+        curl -sL -m 40 "${TOR_ARGS[@]}" -A "$UA" -G \
+            "https://html.duckduckgo.com/html/" --data-urlencode "q=$Q" -o "$TMPH" 2>/dev/null || true
+        if [ -s "$TMPH" ]; then
+            out=$(python3 - "$TMPH" "$MAX" <<'PY'
+import sys, re, html as h
+from urllib.parse import parse_qs, unquote, urlparse
+doc = open(sys.argv[1], errors="replace").read()
+limit = int(sys.argv[2])
+n = 0
+for m in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>(.*?)class="result__extras', doc, re.S):
+    href, title, rest = m.group(1), m.group(2), m.group(3)
+    u = urlparse(href)
+    if "uddg=" in (u.query or ""):
+        href = unquote(parse_qs(u.query)["uddg"][0])
+    elif href.startswith("//"):
+        href = "https:" + href
+    sn = re.search(r'class="result__snippet"[^>]*>(.*?)</a>', rest, re.S)
+    print("URL   :", h.unescape(href))
+    print("JUDUL :", h.unescape(re.sub(r'<[^>]+>', '', title)).strip())
+    if sn:
+        print("DESC  :", h.unescape(re.sub(r'<[^>]+>', '', sn.group(1))).strip()[:200])
+    print("-" * 60)
+    n += 1
+    if n >= limit:
+        break
+PY
+)
+        fi
+    fi
+
+    if [ -n "$out" ]; then
+        printf '%s\n' "$out"
+    else
+        echo "(tidak ada hasil dari Tordex/Tor66/DDG — cek: darkrecon tor)"
+    fi
+    ;;
+
+  onion)
+    [ -n "$Q" ] || die "pemakaian: darkrecon onion \"<url.onion>\""
+    require_tor
+    page=$(curl -sL -m 35 "${TOR_ARGS[@]}" -A "$UA" "$Q") || die "gagal fetch onion (Tor hidup? situs hidup?)"
+    echo "$page" | python3 -c "
+import sys, re, html as h
+doc = sys.stdin.read()
+t = re.search(r'<title[^>]*>(.*?)</title>', doc, re.S | re.I)
+d = re.search(r'<meta name=\"description\" content=\"([^\"]+)\"', doc, re.I)
+print('JUDUL :', h.unescape(t.group(1)).strip() if t else '(tidak ada)')
+print('DESC  :', h.unescape(d.group(1)).strip() if d else '(tidak ada)')
+txt = re.sub(r'<(script|style)[^>]*>.*?</\1>', ' ', doc, flags=re.S | re.I)
+txt = h.unescape(re.sub(r'<[^>]+>', ' ', txt))
+txt = re.sub(r'\s+', ' ', txt).strip()
+print('ISI   :', txt[:600])
+"
+    ;;
+
+  gh)
+    [ -n "$Q" ] || die "pemakaian: darkrecon gh \"<query>\""
+    gh search repos "$Q" --limit 10 --json fullName,description,stargazersCount,updatedAt \
+      --template '{{range .}}{{.fullName}}  ⭐{{.stargazersCount}}  ({{.updatedAt}})
+  {{.description}}
+{{end}}' 2>&1 || die "gh gagal (butuh auth: gh auth login)"
+    ;;
+
+  gh-code)
+    [ -n "$Q" ] || die "pemakaian: darkrecon gh-code \"<query>\""
+    gh search code "$Q" --limit 10 --json path,repository --template \
+      '{{range .}}{{.repository.nameWithOwner}} :: {{.path}}
+{{end}}' 2>&1 || die "gh gagal (butuh auth: gh auth login)"
+    ;;
+
+  gh-user)
+    [ -n "$Q" ] || die "pemakaian: darkrecon gh-user \"<username>\""
+    gh api "users/$Q" --jq '{login, name, bio, company, location, blog, twitter_username, public_repos, followers, created_at}' 2>&1 || die "gh gagal"
+    echo "--- repo top ---"
+    gh api "users/$Q/repos?sort=updated&per_page=8" --jq '.[] | "\(.full_name)  ⭐\(.stargazers_count)  \(.description // "")"' 2>&1
+    ;;
+
+  version)
+    echo "darkrecon $VERSION"
+    ;;
+
+  help|-h|--help|*)
+    usage
+    ;;
+esac
