@@ -126,7 +126,7 @@ Kalau memakai **Tor Browser**, port default-nya `9150` — lihat bagian [Konfigu
 Dari folder repo:
 
 ```bash
-git clone <URL-REPO-ANDA> darkrecon
+git clone https://github.com/gustiakmal52/darkrecon.git darkrecon
 cd darkrecon
 ./install.sh
 ```
